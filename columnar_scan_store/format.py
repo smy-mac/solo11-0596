@@ -1,6 +1,7 @@
 """Version 1 row-group serialization and validation."""
 import hashlib
 import json
+import re
 import struct
 import zlib
 
@@ -12,6 +13,7 @@ FILE = 8 << 20
 PAGE = WINDOW * 4102 + 32
 HEADER = b'CSGROUP\x01'
 TAIL = struct.Struct('<8sII')
+GROUP_ID_RE = re.compile(r'[0-9a-f]{32}\Z')
 
 
 class StoreError(ValueError):
@@ -233,3 +235,73 @@ def footer(file, size, schema, ref):
             position += length
     require(position == start, 'unexpected bytes before footer')
     return columns, len(HEADER) + TAIL.size + len(data)
+
+
+def validate_group_bytes(data, schema):
+    """Validate one complete framed v1 group byte string against ``schema``.
+
+    Unlike :func:`footer`, which only checks the footer structure against a
+    catalog reference, this verifies the embedded identity and schema
+    fingerprint, checks every page CRC, decodes every page (so illegal page
+    encodings are rejected), and recomputes column statistics from the decoded
+    values.  Returns ``(group_id, rows, columns)`` where ``columns`` is the
+    validated footer column description list.
+    """
+    size = len(data)
+    require(len(HEADER) + TAIL.size < size <= FILE, 'invalid row group size')
+    require(data[:len(HEADER)] == HEADER, 'invalid row group header')
+    tail = data[size - TAIL.size:]
+    magic, length, checksum = TAIL.unpack(tail)
+    start = size - TAIL.size - length
+    require(magic == b'CSFOOT\x01\x00' and 0 < length <= META and start >= len(HEADER),
+            'invalid footer locator')
+    footer_data = data[start:start + length]
+    require(crc(footer_data + tail[:12]) == checksum, 'footer checksum mismatch')
+    meta = parse(footer_data)
+    require(isinstance(meta, list) and len(meta) == 5, 'invalid footer')
+    version, group, schema_digest, rows, columns = meta
+    require(type(version) is int and version == 1, 'invalid group version')
+    require(isinstance(group, str) and GROUP_ID_RE.fullmatch(group), 'invalid group identity')
+    require(schema_digest == digest(canonical(schema)), 'row group schema does not match target table')
+    require(type(rows) is int and 1 <= rows <= ROWS, 'invalid row count')
+    require(isinstance(columns, list) and len(columns) == len(schema), 'invalid footer column count')
+    position = len(HEADER)
+    for col, entry in zip(schema, columns):
+        require(isinstance(entry, list) and len(entry) == 2, 'invalid footer column')
+        stats, pages = entry
+        require(isinstance(stats, list) and len(stats) == 3, 'invalid column statistics')
+        nulls, low, high = stats
+        require(type(nulls) is int and 0 <= nulls <= rows and (col['nullable'] or not nulls),
+                'invalid null count')
+        if nulls == rows:
+            require(low is None and high is None, 'invalid all-null statistics')
+        else:
+            require(low is not None and high is not None and valid(low, col) and valid(high, col)
+                    and low <= high, 'invalid statistics interval')
+        require(isinstance(pages, list) and len(pages) == (rows + WINDOW - 1) // WINDOW,
+                'invalid page count')
+        decoded = []
+        for i, page in enumerate(pages):
+            require(isinstance(page, list) and len(page) == 6, 'invalid page entry')
+            first, count, offset, length, encoding, page_checksum = page
+            encodings = ('empty', 'raw', 'delta' if col['type'] == 'int' else 'dict')
+            require(all(type(x) is int for x in (first, count, offset, length, page_checksum))
+                    and first == i * WINDOW and count == min(WINDOW, rows - first)
+                    and offset == position and (count + 7) // 8 <= length <= PAGE
+                    and offset + length <= start and encoding in encodings
+                    and 0 <= page_checksum < 1 << 32,
+                    f'invalid page range or encoding in {col["name"]} page {i}')
+            payload = data[offset:offset + length]
+            require(len(payload) == length, 'short page payload')
+            require(crc(payload) == page_checksum,
+                    f'column {col["name"]} page {i}: page checksum mismatch')
+            try:
+                decoded.extend(decode(payload, encoding, count, col))
+            except StoreError as exc:
+                raise StoreError(f'column {col["name"]} page {i}: {exc}') from exc
+            position += length
+        require(len(decoded) == rows, f'column {col["name"]}: decoded row count mismatch')
+        require(stat(decoded) == stats,
+                f'column {col["name"]}: group statistics do not match decoded values')
+    require(position == start, 'unexpected bytes before footer')
+    return group, rows, columns

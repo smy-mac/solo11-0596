@@ -11,7 +11,7 @@ import uuid
 
 from .format import (FILE, INPUT, META, ROWS, StoreError, build, canonical, crc,
                      decode, footer, integer, parse, read_at, require, schema_check,
-                     stat, valid)
+                     stat, valid, validate_group_bytes)
 
 BUDGET = 128 << 20
 GROUPS = 256
@@ -42,6 +42,36 @@ def read_batch(path):
         lines.pop()
     require(1 <= len(lines) <= ROWS, 'batch requires 1 to 4096 rows')
     return [parse(line) for line in lines]
+
+
+def read_exact(stream, size):
+    """Read exactly ``size`` bytes from a binary stream, tolerating short reads."""
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise StoreError('truncated import record')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def read_frame_length(stream):
+    """Read the 4-byte little-endian frame length.
+
+    Returns ``None`` on a clean EOF at a frame boundary, which the caller
+    treats as a missing zero-length end marker.
+    """
+    data = b''
+    while len(data) < 4:
+        chunk = stream.read(4 - len(data))
+        if not chunk:
+            if not data:
+                return None
+            raise StoreError('truncated 4-byte frame length prefix')
+        data += chunk
+    return struct.unpack('<I', data)[0]
 
 
 def catalog_bytes(schema, groups):
@@ -236,6 +266,81 @@ class Store:
             self._sync()
             self._phase('after_sync')
             return {'generation': len(refs) + 1, 'group': group, 'rows': len(batch)}
+
+    def import_stream(self, stream):
+        """Import a framed v1 row-group byte stream from a binary stream.
+
+        Framing: repeated ``uint32`` little-endian length followed by that many
+        complete v1 group bytes; a zero length is the end marker and the
+        stream must reach EOF immediately afterwards.  Every record is fully
+        validated against the table schema (identity fingerprint, page CRCs,
+        all page decodes and recomputed statistics) before being buffered.
+        The whole batch becomes visible through a single atomic catalog
+        replacement, so readers either see every imported group or none.  The
+        exclusive directory lock is only held during the short commit, never
+        while reading the (possibly slow or chunked) input.
+        """
+        schema, refs, _ = self._read_catalog()
+        require(not os.path.lexists(self.directory / MANIFEST_STAGE),
+                'staged catalog exists; run recover')
+        existing_ids = {ref[0] for ref in refs}
+        capacity = GROUPS - len(refs)
+        require(capacity > 0, 'committed row group limit reached')
+        managed_start = sum(path.lstat().st_size for path in self._managed())
+        imported = []
+        seen = set()
+        total_bytes = 0
+        while True:
+            length = read_frame_length(stream)
+            require(length is not None,
+                    'missing zero-length end marker: unexpected EOF')
+            if length == 0:
+                require(stream.read(1) == b'', 'unexpected bytes after end marker')
+                break
+            require(length <= FILE,
+                    f'frame length {length} exceeds row group file limit {FILE}')
+            data = read_exact(stream, length)
+            group, rows, _columns = validate_group_bytes(data, schema)
+            require(ID.fullmatch(group), f'invalid row group identity {group!r}')
+            require(group not in seen and group not in existing_ids,
+                    f'duplicate row group {group}')
+            require(len(imported) < capacity, 'committed row group limit reached')
+            provisional = (refs + [[g, r, len(d)] for g, r, d in imported]
+                           + [[group, rows, len(data)]])
+            catalog_len = len(catalog_bytes(schema, provisional))
+            require(managed_start + total_bytes + len(data) + catalog_len <= BUDGET,
+                    'managed file budget exceeded')
+            seen.add(group)
+            imported.append((group, rows, data))
+            total_bytes += len(data)
+            self._phase('import_record')
+        require(imported, 'empty import batch')
+        total_rows = sum(rows for _group, rows, _data in imported)
+        with self._lock(fcntl.LOCK_EX):
+            schema, refs, _ = self._read_catalog()
+            require(not os.path.lexists(self.directory / MANIFEST_STAGE),
+                    'staged catalog exists; run recover')
+            current_ids = {ref[0] for ref in refs}
+            require(len(refs) + len(imported) <= GROUPS, 'committed row group limit reached')
+            for group, _rows, _data in imported:
+                require(group not in current_ids, f'duplicate row group {group}')
+            new_refs = refs + [[group, rows, len(data)] for group, rows, data in imported]
+            catalog = catalog_bytes(schema, new_refs)
+            self._budget(total_bytes + len(catalog))
+            for group, _rows, data in imported:
+                candidate = self.directory / f'.group-{group}.pending'
+                final = self.directory / group_file(group)
+                require(not os.path.lexists(final), 'row group already exists')
+                self._write(candidate.name, data)
+                os.rename(candidate, final)
+            self._sync()
+            self._write(MANIFEST_STAGE, catalog)
+            self._phase('before_replace')
+            os.replace(self.directory / MANIFEST_STAGE, self.directory / MANIFEST)
+            self._sync()
+            self._phase('after_sync')
+        return {'ok': True, 'generation': len(new_refs), 'groups': len(imported),
+                'rows': total_rows, 'bytes': total_bytes}
 
     @contextmanager
     def _group(self, schema, ref):

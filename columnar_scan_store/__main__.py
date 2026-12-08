@@ -11,6 +11,8 @@ def main():
     for name, argument in [('init', 'schema'), ('append', 'input'), ('scan', 'query')]:
         commands.add_parser(name).add_argument(f'--{argument}', required=True)
     commands.add_parser('recover')
+    commands.add_parser('import',
+                        help='import a framed v1 row-group stream from standard input')
     args = parser.parse_args()
     store = Store(args.dir)
     try:
@@ -20,6 +22,8 @@ def main():
             records = [store.append(read_batch(args.input))]
         elif args.command == 'scan':
             records = store.scan(read_json(args.query))
+        elif args.command == 'import':
+            records = [store.import_stream(sys.stdin.buffer)]
         else:
             records = [store.recover()]
         for record in records:
