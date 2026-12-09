@@ -116,55 +116,164 @@ def encode(values, kind):
 
 
 def decode(payload, encoding, rows, col):
-    size = (rows + 7) // 8
-    require(len(payload) >= size, 'short bitmap')
-    mask = int.from_bytes(payload[:size], 'little')
-    require(mask >> rows == 0, 'nonzero bitmap padding')
-    count = mask.bit_count()
-    require(col['nullable'] or count == rows, 'null in nonnullable column')
-    data = payload[size:]
-    if encoding == 'empty':
-        require(not count and not data, 'invalid empty page')
-        return [None] * rows
-    require(count > 0, 'missing nonnull value')
-    if col['type'] == 'int':
+    return PageCursor(payload, encoding, rows, col).all_values()
+
+
+class PageCursor:
+    """Validated random-access view of one page payload.
+
+    The complete page is validated while the cursor is constructed (bitmap
+    padding and counts, length chains, strict UTF-8, dictionary uniqueness and
+    index bounds, delta arithmetic).  Values are then decoded one at a time on
+    demand, so a wide scan or a full recovery never materializes a whole page
+    of Python strings at once.  Because validation finishes before
+    ``value_at`` is ever called, a corrupt page surfaces before the first row
+    of the window is delivered.
+
+    All offsets stored here are absolute inside ``payload`` (the exact bytes
+    read from the source page), so the payload is retained exactly once.
+    """
+
+    __slots__ = ('payload', 'encoding', 'rows', 'col', 'bitmap_size', 'mask',
+                 'count', 'records', 'dict_entries', 'indices_start',
+                 'indices_count', 'base', 'width', 'bits')
+
+    def __init__(self, payload, encoding, rows, col):
+        self.payload = payload
+        self.encoding = encoding
+        self.rows = rows
+        self.col = col
+        size = (rows + 7) // 8
+        require(len(payload) >= size, 'short bitmap')
+        mask = int.from_bytes(payload[:size], 'little')
+        require(mask >> rows == 0, 'nonzero bitmap padding')
+        count = mask.bit_count()
+        require(col['nullable'] or count == rows, 'null in nonnullable column')
+        self.bitmap_size = size
+        self.mask = mask
+        self.count = count
+        self.records = None          # text raw: (start, length) per present value
+        self.dict_entries = None     # text dict: (start, length) per dictionary item
+        self.indices_start = 0      # text dict: start of the per-present indices
+        self.indices_count = 0
+        self.base = 0
+        self.width = 0
+        self.bits = 0
+        if encoding == 'empty':
+            require(not count and len(payload) == size, 'invalid empty page')
+            return
+        require(count > 0, 'missing nonnull value')
+        if col['type'] == 'int':
+            self._init_int(encoding, count)
+        elif col['type'] == 'text':
+            self._init_text(encoding, count)
+        else:  # pragma: no cover - schema_check rejects other types
+            raise StoreError('invalid column type')
+
+    def _read_text_chain(self, offset, entries):
+        """Parse ``entries`` length-prefixed texts starting at ``offset``.
+
+        Every value is strict-UTF-8 decoded once for validation and the
+        returned offsets stay valid for lazy re-decoding during row emission.
+        """
+        payload = self.payload
+        records = []
+        for _ in range(entries):
+            require(offset + 2 <= len(payload), 'short text length')
+            length, = struct.unpack_from('<H', payload, offset)
+            offset += 2
+            require(length <= 4096 and offset + length <= len(payload), 'invalid text length')
+            payload[offset:offset + length].decode('utf-8')
+            records.append((offset, length))
+            offset += length
+        return records, offset
+
+    def _init_text(self, encoding, count):
         if encoding == 'raw':
-            require(len(data) == count * 8, 'invalid integer length')
-            values = struct.unpack(f'<{count}q', data)
+            records, offset = self._read_text_chain(self.bitmap_size, count)
+            require(offset == len(self.payload), 'extra text bytes')
+            self.records = records
+        elif encoding == 'dict':
+            start = self.bitmap_size
+            require(len(self.payload) >= start + 2, 'short dictionary header')
+            entries, = struct.unpack_from('<H', self.payload, start)
+            require(1 <= entries <= count, 'invalid dictionary size')
+            records, offset = self._read_text_chain(start + 2, entries)
+            # UTF-8 is a bijection over valid text, so byte slices compare
+            # exactly like the decoded dictionary strings would.
+            unique = {bytes(self.payload[off:off + length]) for off, length in records}
+            require(len(unique) == entries, 'duplicate dictionary value')
+            self.indices_start = offset
+            self.indices_count = count
+            require(len(self.payload) - offset == count, 'invalid dictionary index length')
+            max_index = max(self.payload[offset:offset + count])
+            require(max_index < entries, 'invalid dictionary index')
+            self.dict_entries = records
         else:
-            require(len(data) >= 9, 'short delta header')
-            base, width = struct.unpack_from('<qB', data)
-            require(width <= 64 and len(data) == 9 + (count * width + 7) // 8, 'invalid delta length')
-            bits = int.from_bytes(data[9:], 'little')
+            raise StoreError('invalid text page encoding')
+
+    def _init_int(self, encoding, count):
+        start = self.bitmap_size
+        if encoding == 'raw':
+            require(len(self.payload) == start + count * 8, 'invalid integer length')
+        elif encoding == 'delta':
+            require(len(self.payload) >= start + 9, 'short delta header')
+            base, width = struct.unpack_from('<qB', self.payload, start)
+            data_size = (count * width + 7) // 8
+            require(width <= 64 and len(self.payload) == start + 9 + data_size,
+                    'invalid delta length')
+            bits = int.from_bytes(self.payload[start + 9:], 'little')
             require(bits >> (count * width) == 0, 'nonzero delta padding')
             limit = (1 << width) - 1
-            values = [base + ((bits >> (i * width)) & limit) for i in range(count)]
-            require(all(map(integer, values)), 'delta overflow')
-    else:
-        offset = 0
-        entries = count
-        if encoding == 'dict':
-            require(len(data) >= 2, 'short dictionary header')
-            entries, = struct.unpack_from('<H', data)
-            require(1 <= entries <= count, 'invalid dictionary size')
-            offset = 2
-        values = []
-        for _ in range(entries):
-            require(offset + 2 <= len(data), 'short text length')
-            length, = struct.unpack_from('<H', data, offset)
-            offset += 2
-            require(length <= 4096 and offset + length <= len(data), 'invalid text length')
-            values.append(data[offset:offset + length].decode('utf-8'))
-            offset += length
-        if encoding == 'dict':
-            indices = data[offset:]
-            require(len(set(values)) == entries, 'duplicate dictionary value')
-            require(len(indices) == count and max(indices) < entries, 'invalid dictionary index')
-            values = [values[i] for i in indices]
+            for ordinal in range(count):
+                value = base + ((bits >> (ordinal * width)) & limit)
+                require(integer(value), 'delta overflow')
+            self.base = base
+            self.width = width
+            self.bits = bits
         else:
-            require(offset == len(data), 'extra text bytes')
-    items = iter(values)
-    return [next(items) if mask & (1 << i) else None for i in range(rows)]
+            raise StoreError('invalid integer page encoding')
+
+    def _ordinal(self, row):
+        """Index of ``row`` among the non-null entries (rows are 0-based)."""
+        return (self.mask & ((1 << row) - 1)).bit_count()
+
+    def value_at(self, row):
+        if ((self.mask >> row) & 1) == 0:
+            return None
+        ordinal = self._ordinal(row)
+        if self.col['type'] == 'int':
+            if self.encoding == 'raw':
+                return struct.unpack_from('<q', self.payload,
+                                          self.bitmap_size + ordinal * 8)[0]
+            limit = (1 << self.width) - 1
+            return self.base + ((self.bits >> (ordinal * self.width)) & limit)
+        if self.encoding == 'dict':
+            index = self.payload[self.indices_start + ordinal]
+            start, length = self.dict_entries[index]
+        else:
+            start, length = self.records[ordinal]
+        return self.payload[start:start + length].decode('utf-8')
+
+    def all_values(self):
+        return [self.value_at(i) for i in range(self.rows)]
+
+    def statistics(self):
+        """Recompute ``[null_count, min, max]`` while streaming the page."""
+        nulls = 0
+        low = None
+        high = None
+        for row in range(self.rows):
+            value = self.value_at(row)
+            if value is None:
+                nulls += 1
+            elif low is None:
+                low = high = value
+            elif value < low:
+                low = value
+            elif value > high:
+                high = value
+        return [nulls, low, high]
 
 
 def build(schema, rows, group):

@@ -9,8 +9,8 @@ import struct
 import time
 import uuid
 
-from .format import (FILE, INPUT, META, ROWS, StoreError, build, canonical, crc,
-                     decode, footer, integer, parse, read_at, require, schema_check,
+from .format import (FILE, INPUT, META, ROWS, PageCursor, StoreError, build, canonical,
+                     crc, footer, integer, parse, read_at, require, schema_check,
                      stat, valid)
 
 BUDGET = 128 << 20
@@ -247,16 +247,16 @@ class Store:
             raise StoreError(f'group {ref[0]}: {exc}') from exc
 
     @staticmethod
-    def _page(file, page, col, metrics):
+    def _cursor(file, page, col, metrics):
         first, rows, offset, length, encoding, checksum = page
         try:
             payload = read_at(file, offset, length)
             metrics['pages_read'] += 1
             metrics['page_bytes'] += length
             require(crc(payload) == checksum, 'page checksum mismatch')
-            values = decode(payload, encoding, rows, col)
+            cursor = PageCursor(payload, encoding, rows, col)
             metrics['pages_decoded'] += 1
-            return values
+            return cursor
         except (OSError, ValueError) as exc:
             raise StoreError(f'column {col["name"]}, page {first // 256}: {exc}') from exc
 
@@ -267,10 +267,27 @@ class Store:
             for ref in refs:
                 with self._group(schema, ref) as (file, columns, _):
                     for col, (stats, pages) in zip(schema, columns):
-                        values = []
+                        # Stream every page: each page is fully checksummed and
+                        # validated, and group statistics are recomputed without
+                        # retaining the column's decoded values.
+                        nulls = 0
+                        low = None
+                        high = None
                         for page in pages:
-                            values.extend(self._page(file, page, col, metrics))
-                        require(stat(values) == stats, f'column {col["name"]}: statistics mismatch')
+                            cursor = self._cursor(file, page, col, metrics)
+                            page_nulls, page_low, page_high = cursor.statistics()
+                            nulls += page_nulls
+                            if page_low is not None:
+                                if low is None:
+                                    low = page_low
+                                elif page_low < low:
+                                    low = page_low
+                                if high is None:
+                                    high = page_high
+                                elif page_high > high:
+                                    high = page_high
+                        require([nulls, low, high] == stats,
+                                f'column {col["name"]}: statistics mismatch')
             keep = {LOCK, MANIFEST, *(group_file(ref[0]) for ref in refs)}
             removed = []
             for path in sorted(self._managed()):
@@ -297,35 +314,44 @@ class Store:
                     metrics['skipped_groups'] += 1
                     continue
                 for window, entry in enumerate(columns[0][1]):
-                    cache = {}
+                    # Cursors (and their single retained page payload) are
+                    # cached per window; decoded row values are never retained
+                    # beyond the row currently being yielded.
+                    cursors = {}
 
-                    def values(index):
-                        if index not in cache:
-                            cache[index] = self._page(file, columns[index][1][window], schema[index], metrics)
-                        return cache[index]
+                    def cursor_for(index):
+                        if index not in cursors:
+                            cursors[index] = self._cursor(
+                                file, columns[index][1][window], schema[index], metrics)
+                        return cursors[index]
 
-                    selected = range(entry[1])
+                    selected = list(range(entry[1]))
                     for index, op, low, high in predicates:
                         if not selected:
                             break
-                        column = values(index)
-                        selected = [i for i in selected if matches(column[i], op, low, high)]
+                        cursor = cursor_for(index)
+                        selected = [i for i in selected
+                                    if matches(cursor.value_at(i), op, low, high)]
                     if not selected:
                         continue
                     metrics['matched_rows'] += len(selected)
-                    inputs = [values(index) if index is not None else None for _, index in output]
                     if projecting:
+                        # Every projected page is loaded and fully validated
+                        # before the first row is yielded.
+                        projected = [cursor_for(index) for _, index in output]
                         for i in selected:
-                            yield {'row': [column[i] for column in inputs]}
+                            yield {'row': [cursor.value_at(i) for cursor in projected]}
                     else:
                         for j, (op, index) in enumerate(output):
                             if index is None:
                                 aggregates[j] += len(selected)
                             else:
-                                column = inputs[j]
+                                cursor = cursor_for(index)
                                 for i in selected:
-                                    if column[i] is not None:
-                                        aggregates[j] = (aggregates[j] or 0) + (1 if op == 'count' else column[i])
+                                    value = cursor.value_at(i)
+                                    if value is not None:
+                                        aggregates[j] = (aggregates[j] or 0) + (
+                                            1 if op == 'count' else value)
         result = {'ok': True, **metrics}
         if not projecting:
             result['aggregate'] = aggregates
