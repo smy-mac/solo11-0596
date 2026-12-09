@@ -260,25 +260,55 @@ class Store:
         except (OSError, ValueError) as exc:
             raise StoreError(f'column {col["name"]}, page {first // 256}: {exc}') from exc
 
+    def _validate_refs(self, schema, refs, metrics):
+        """Fully decode every page of every referenced group and recompute stats.
+
+        A published group file is immutable once its catalog reference is
+        visible, so validation reads it without holding the directory lock.
+        Every page is checksum-verified and decoded, and the column statistics
+        are recomputed from the decoded values.  Failures are wrapped with the
+        group id (via ``_group``) and the column name (via ``_page``).
+        """
+        for ref in refs:
+            with self._group(schema, ref) as (file, columns, _):
+                for col, (stats, pages) in zip(schema, columns):
+                    values = []
+                    for page in pages:
+                        values.extend(self._page(file, page, col, metrics))
+                    require(stat(values) == stats,
+                            f'column {col["name"]}: statistics mismatch')
+
     def recover(self):
-        with self._lock(fcntl.LOCK_EX):
-            schema, refs, _ = self._read_catalog()
-            metrics = dict(pages_read=0, page_bytes=0, pages_decoded=0)
-            for ref in refs:
-                with self._group(schema, ref) as (file, columns, _):
-                    for col, (stats, pages) in zip(schema, columns):
-                        values = []
-                        for page in pages:
-                            values.extend(self._page(file, page, col, metrics))
-                        require(stat(values) == stats, f'column {col["name"]}: statistics mismatch')
-            keep = {LOCK, MANIFEST, *(group_file(ref[0]) for ref in refs)}
-            removed = []
-            for path in sorted(self._managed()):
-                if path.name not in keep and fsstat.S_ISREG(path.lstat().st_mode):
-                    path.unlink()
-                    removed.append(path.name)
-            self._sync()
-            return {'generation': len(refs), 'groups': len(refs), 'removed': removed}
+        # Validation of published, immutable group files is the slow part and
+        # runs WITHOUT the directory lock: a stalled page read must not block
+        # ordinary append (exclusive) or scan (shared) operations.  The lock
+        # is only held for short catalog captures and for the final cleanup
+        # commit.  The loop converges on a catalog whose every reference has
+        # been fully validated before any unreferenced file is removed.
+        metrics = dict(pages_read=0, page_bytes=0, pages_decoded=0)
+        validated = set()
+        schema = None
+        refs = []
+        while True:
+            with self._lock(fcntl.LOCK_EX):
+                schema, refs, _ = self._read_catalog()
+                pending = [ref for ref in refs if ref[0] not in validated]
+                if not pending:
+                    # The exclusive lock is held for this whole section, so no
+                    # append or concurrent recover can change the catalog here.
+                    # Every reference in this catalog was validated above.
+                    keep = {LOCK, MANIFEST, *(group_file(ref[0]) for ref in refs)}
+                    removed = []
+                    for path in sorted(self._managed()):
+                        if path.name not in keep and fsstat.S_ISREG(path.lstat().st_mode):
+                            path.unlink()
+                            removed.append(path.name)
+                    self._sync()
+                    return {'generation': len(refs), 'groups': len(refs), 'removed': removed}
+            # Lock released while decoding the pending groups; a slow or paused
+            # page read therefore leaves append/scan free to proceed.
+            self._validate_refs(schema, pending, metrics)
+            validated.update(ref[0] for ref in pending)
 
     def scan(self, query):
         """Yield row records and one success record, or a single aggregate success record."""
