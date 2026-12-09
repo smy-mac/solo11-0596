@@ -257,7 +257,7 @@ class Store:
             values = decode(payload, encoding, rows, col)
             metrics['pages_decoded'] += 1
             return values
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, struct.error) as exc:
             raise StoreError(f'column {col["name"]}, page {first // 256}: {exc}') from exc
 
     def recover(self):

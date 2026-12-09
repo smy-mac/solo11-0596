@@ -75,7 +75,9 @@ class TableTest(unittest.TestCase):
         self.check_rows(list(self.store.scan(QUERY)), all_rows, 2)
         schema, refs, _ = self.store._read_catalog()
         with self.store._group(schema, refs[0]) as (_, cols, _):
-            self.assertEqual([column[1][0][4] for column in cols], ['delta', 'empty', 'dict', 'raw'])
+            # The upgraded writer encodes the dense consecutive key page as
+            # the new 'seq' codec; the other first-page choices are unchanged.
+            self.assertEqual([column[1][0][4] for column in cols], ['seq', 'empty', 'dict', 'raw'])
         where = [{'column': 'key', 'op': 'range', 'min': 255, 'max': 256}, {'column': 'word', 'op': 'is_not_null'}]
         result = list(self.store.scan({'project': ['key'], 'where': where}))
         expected = [[r['key']] for r in all_rows if 255 <= r['key'] <= 256 and r['word'] is not None]
