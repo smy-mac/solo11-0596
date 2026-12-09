@@ -23,10 +23,24 @@ EOF
 python3 -B -m columnar_scan_store --dir "$work/table" init --schema "$work/schema.json"
 python3 -B -m columnar_scan_store --dir "$work/table" append --input "$work/batch.jsonl"
 python3 -B -m columnar_scan_store --dir "$work/table" scan --query "$work/query.json"
+python3 -B -m columnar_scan_store --dir "$work/table" bounded --query "$work/query.json" --budget 10000
 python3 -B -m columnar_scan_store --dir "$work/table" recover
 ```
 
 初始化返回代次 0。追加返回 `generation`、`group` 和 `rows`。恢复返回当前代次、引用数和已清理文件名。扫描输出 `{"row":[...]}` JSONL，列值按投影顺序排列，重复行保留。最后一条记录包含 `ok: true`、捕获的 `generation` 和扫描计数。缺少成功终结记录的扫描输出应丢弃。成功退出码为 0，数据、文件或锁错误为 1，命令用法错误为 2。错误说明写到标准错误。
+
+### 有读取额度的投影查询
+
+`bounded`（Python 入口 `Store(path).bounded_scan(query, budget, *, cursor=None)`）只支持投影查询，谓词与投影语义与普通 `scan` 完全一致，但每次调用实际读取的源列页负载不超过 `budget` 字节（正整数）。它返回**一条**成功终结记录，而不是行流：
+
+- `generation`：捕获代次；`confirmed`：按全表行位置（代次内从 0 开始、跨组连续）递增的已确认记录，每项为 `{"position": 位置, "row": [投影值...]}`，列顺序与重复值语义同普通扫描。
+- `corrupt`：所需页已损坏的未确认位置，`reason` 为 `"corrupt"`；`unconfirmed`：因读取额度不足而未交付的位置，`reason` 为 `"budget"`。能被任何健康谓词排除的位置不计入任何缺口。
+- `cursor`：不透明续查令牌；额度缺口全部解决时为 `null`。`page_bytes` 等页负载计数与清单、文件头、组目录等 `metadata_bytes` 分列。
+
+页 CRC 失败，或页通过完整性校验却无法按声明类型完整解码（例如差分位宽超出 0–64、文本不是合法 UTF-8），都计为坏页：该页不交付任何部分解码值，相关位置记为损坏，但查询正常终结。读取在调用前按页门控，因此 `page_bytes` 永不超过 `budget`；畸形页、重复读取和随后丢弃的字节都计入。即使某谓词页损坏，其余健康谓词仍继续评估并可排除位置。清单或组目录无法安全解析时操作明确报错，不产生可续查结果。普通 `scan` 与 `recover` 保持严格行为，遇到坏页仍报错。
+
+续查把上一轮的 `cursor` 交回 `bounded_scan`。令牌固定首轮代次、表引用历史、查询指纹，以及此前已经读取并结算过的物理页集合：续查沿用原代次，对之后追加的组不可见；同一表目录在续查前可以普通 `append`。续查会重新评估完整谓词，只有仍满足全部健康谓词的待处理位置才会被确认；已结算页可被重新打开用于谓词判断，但其负载字节不再计入本轮额度，已交付结果所用、且本轮无需访问的页不会被重新打开。令牌只能用于同一张表（引用历史前缀一致）和同一个查询，畸形或越界的令牌明确拒绝。若额度小到连最小的所需页都无法读取、续查无法推进，会明确报错而不是返回不可推进的令牌。不带 `cursor` 的新查询捕获当前代次，能看到所有已追加的行。
+
 
 查询提供 `project` 或 `aggregate`，可附 `where` 数组，其中的条件取逻辑与。`range` 是整数闭区间，空值不匹配。`is_null` 和 `is_not_null` 支持两种列类型。以下查询只输出一条包含 `aggregate` 数组及扫描计数的成功记录。
 
@@ -36,7 +50,7 @@ python3 -B -m columnar_scan_store --dir "$work/table" recover
 
 `count` 省略 `column` 时计数匹配行。带列的 `count` 与 `sum` 忽略空值。无非空输入时 `sum` 返回 `null`，计数返回 0。整数和精确计算。查询最多支持 128 个谓词和 32 个输出项。
 
-Python 入口为 `from columnar_scan_store import Store`。使用 `Store(path).init(schema)`、`append(rows)`、`scan(query)` 和 `recover()`。`append` 接受字典迭代对象，`scan` 返回惰性迭代器，在首次消费时捕获目录。提前中止扫描时可调用迭代器的 `close()` 释放文件。操作错误通过 `StoreError` 或底层 `OSError` 报告。每批 1 至 4096 行且最多 2 MiB，文本限制为每值 4096 个 UTF-8 字节，模式限制为 1 至 32 个唯一列。`int` 为有符号 64 位整数，`text` 为 UTF-8。CLI 对原始 JSONL 检查大小和重复字段，Python 接口按紧凑 UTF-8 JSONL 检查大小。
+Python 入口为 `from columnar_scan_store import Store`。使用 `Store(path).init(schema)`、`append(rows)`、`scan(query)`、`bounded_scan(query, budget, cursor=None)` 和 `recover()`。`append` 接受字典迭代对象，`scan` 返回惰性迭代器，在首次消费时捕获目录；`bounded_scan` 返回单条终结记录（见上节）。提前中止扫描时可调用迭代器的 `close()` 释放文件。操作错误通过 `StoreError` 或底层 `OSError` 报告。每批 1 至 4096 行且最多 2 MiB，文本限制为每值 4096 个 UTF-8 字节，模式限制为 1 至 32 个唯一列。`int` 为有符号 64 位整数，`text` 为 UTF-8。CLI 对原始 JSONL 检查大小和重复字段，Python 接口按紧凑 UTF-8 JSONL 检查大小。
 
 扫描计数包括候选和跳过行组数、读取和解码页数、页负载字节、单独的元数据字节数以及匹配行数。候选数为捕获清单中的组数。扫描先核验页目录及组统计，再按谓词和投影读页。只对读取的页验证负载校验和。恢复验证所有引用的页，并重算统计。
 

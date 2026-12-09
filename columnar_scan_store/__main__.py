@@ -11,6 +11,10 @@ def main():
     for name, argument in [('init', 'schema'), ('append', 'input'), ('scan', 'query')]:
         commands.add_parser(name).add_argument(f'--{argument}', required=True)
     commands.add_parser('recover')
+    bounded = commands.add_parser('bounded')
+    bounded.add_argument('--query', required=True)
+    bounded.add_argument('--budget', required=True, type=int)
+    bounded.add_argument('--cursor')
     args = parser.parse_args()
     store = Store(args.dir)
     try:
@@ -20,6 +24,12 @@ def main():
             records = [store.append(read_batch(args.input))]
         elif args.command == 'scan':
             records = store.scan(read_json(args.query))
+        elif args.command == 'bounded':
+            cursor = None
+            if args.cursor:
+                with open(args.cursor, 'r', encoding='utf-8') as handle:
+                    cursor = handle.read().strip()
+            records = [store.bounded_scan(read_json(args.query), args.budget, cursor=cursor)]
         else:
             records = [store.recover()]
         for record in records:
